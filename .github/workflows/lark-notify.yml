@@ -1,0 +1,176 @@
+name: Lark notifications
+
+on:
+  push:
+    branches: ['**']
+  pull_request_target:
+    types: [opened, closed]
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ['**', '!Lark notifications', '!Release', '!Release Skills', '!Publish to ClawHub']
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+jobs:
+  notify:
+    if: >-
+      github.repository_owner == 'Transfinite-AI' && (
+        (github.event_name == 'push' && !github.event.deleted &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+        (github.event_name == 'pull_request_target' &&
+          (github.event.action == 'opened' || (github.event.pull_request.merged &&
+           github.event.pull_request.base.ref != github.event.repository.default_branch))) ||
+        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+        (github.event_name == 'workflow_run' && github.event.workflow_run.name != github.workflow &&
+          github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event.workflow_run.event) &&
+          contains(fromJSON('["success","failure","timed_out"]'), github.event.workflow_run.conclusion))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      # Metadata only. Never check out a PR or interpolate titles into executable code.
+      - name: Send signed group notification
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TF_LARK_GROUP_BOT: ${{ secrets.TF_LARK_GROUP_BOT }}
+        run: |
+          import base64
+          import hashlib
+          import hmac
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          env = os.environ
+          with open(env["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          repo = env["GITHUB_REPOSITORY"]
+          web = "https://github.com/" + repo
+          default = event["repository"]["default_branch"]
+          kind = env["GITHUB_EVENT_NAME"]
+
+          def api(path):
+              request = urllib.request.Request(
+                  "https://api.github.com/repos/" + repo + "/" + path,
+                  headers={"Authorization": "Bearer " + env["GH_TOKEN"]})
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(request, timeout=10) as response:
+                          return json.load(response)
+                  except (OSError, ValueError):
+                      if attempt == 2:
+                          raise
+                      time.sleep(2 ** attempt)
+
+          def clean(value):
+              title = (str(value).splitlines() or [""])[0]
+              title = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", title)
+              return title.replace("<", "＜").replace(">", "＞").replace("@", "＠")[:120]
+
+          def previous_failed(run):
+              if run["run_attempt"] > 1:
+                  last = api(f"actions/runs/{run['id']}/attempts/{run['run_attempt'] - 1}")
+                  if last["conclusion"] in ("failure", "timed_out", "success"):
+                      return last["conclusion"] != "success"
+              query = urllib.parse.urlencode({"branch": default, "status": "completed", "per_page": 100})
+              past = api(f"actions/workflows/{run['workflow_id']}/runs?{query}")["workflow_runs"]
+              valid = [r for r in past if r["id"] != run["id"] and r["updated_at"] <= run["updated_at"]
+                       and r["head_repository"] and r["head_repository"]["full_name"] == repo
+                       and r["event"] in ("push", "schedule", "workflow_dispatch")
+                       and r["conclusion"] in ("failure", "timed_out", "success")]
+              last = max(valid, key=lambda r: (r["updated_at"], r["run_number"]), default=None)
+              return bool(last and last["conclusion"] != "success")
+
+          actor = event["sender"]["login"]
+          lines = []
+          if kind == "push":
+              head = event["after"]
+              commits = event.get("commits") or [event["head_commit"]]
+              count = event.get("size", len(commits))
+              title = "默认分支推送"
+              path = "commit/" + head if count == 1 else f"compare/{event['before']}...{head}"
+              # A merge to the default branch is represented by its push only.
+              try:
+                  pulls = api("commits/" + head + "/pulls")
+              except (OSError, ValueError):
+                  print("PR lookup unavailable. Sending the push summary.")
+                  pulls = []
+              for pr in pulls:
+                  if pr.get("merged_at") and pr["base"]["ref"] == default and pr["merge_commit_sha"] == head:
+                      title, path = f"PR #{pr['number']} 已合并", f"pull/{pr['number']}"
+                      lines.append(clean(pr["title"]))
+                      break
+              lines.append(f"{clean(default)} · {clean(actor)} · {count} 次提交")
+              lines.extend("• " + clean(c["message"]) for c in reversed(commits[-3:]))
+          elif kind == "pull_request_target":
+              pr = event["pull_request"]
+              number = pr["number"]
+              title = f"PR #{number} " + ("已新建" if event["action"] == "opened" else "已合并")
+              path = f"pull/{number}"
+              lines.append(clean(pr["title"]))
+              lines.append(f"{clean(pr['head']['ref'])} → {clean(pr['base']['ref'])} · {clean(actor)} · {pr['commits']} 次提交")
+              try:
+                  page = max(1, (pr["commits"] + 99) // 100)
+                  commits = api(f"pulls/{number}/commits?per_page=100&page={page}")
+                  lines.extend("• " + clean(c["commit"]["message"]) for c in reversed(commits[-3:]))
+              except (OSError, ValueError):
+                  print("Commit list unavailable. Sending the PR summary.")
+          elif kind == "release":
+              release = event["release"]
+              title = "正式发布"
+              path = "releases/tag/" + urllib.parse.quote(release["tag_name"], safe="")
+              lines.append(f"{clean(release['tag_name'])} · {clean(release['target_commitish'])} · {clean(actor)}")
+              if release.get("name") and release["name"] != release["tag_name"]:
+                  lines.append(clean(release["name"]))
+          else:
+              run = event["workflow_run"]
+              if run["conclusion"] == "success" and not previous_failed(run):
+                  print("No change from failure to success.")
+                  raise SystemExit(0)
+              title = "CI 已恢复" if run["conclusion"] == "success" else "CI 失败"
+              path = f"actions/runs/{run['id']}"
+              lines.append(f"{clean(run['name'])} · {clean(default)} · {clean(run['triggering_actor']['login'])}")
+              if run.get("head_commit"):
+                  lines.append("• " + clean(run["head_commit"]["message"]))
+
+          token, key = env["TF_LARK_GROUP_BOT"].split(".")
+          if not re.fullmatch(r"[0-9a-fA-F-]{36}", token) or not key:
+              raise SystemExit("Invalid bot configuration")
+          rows = [[{"tag": "text", "text": line}] for line in lines]
+          rows.append([{"tag": "a", "text": "查看详情", "href": web + "/" + path}])
+          post = {"title": f"{repo.split('/')[-1]} · {title}", "content": rows}
+          timestamp = str(int(time.time()))
+          mac = hmac.new(f"{timestamp}\n{key}".encode(), b"", hashlib.sha256)
+          body = {"timestamp": timestamp, "sign": base64.b64encode(mac.digest()).decode(),
+                  "msg_type": "post", "content": {"post": {"zh_cn": post}}}
+          url = "https://open.larksuite.com/open-apis/bot/v2/hook/" + token
+          request = urllib.request.Request(url, json.dumps(body, ensure_ascii=False).encode(),
+                                           {"Content-Type": "application/json"})
+          # Retry only explicit rate limits. A timeout may already have delivered the message.
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(request, timeout=15) as response:
+                      result = json.load(response)
+                  code = result.get("code", result.get("StatusCode"))
+              except urllib.error.HTTPError as exc:
+                  code = exc.code
+              except (OSError, ValueError):
+                  raise SystemExit("Delivery uncertain. Check the group before retrying.")
+              if code == 0:
+                  print("Signed notification accepted by Lark.")
+                  break
+              if code not in (429, 9499, 99991400) or attempt == 2:
+                  raise SystemExit(f"Lark rejected notification (code {code})")
+              time.sleep(5 * (attempt + 1))
